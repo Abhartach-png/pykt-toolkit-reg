@@ -4,6 +4,7 @@ import os
 
 from .dkt import DKT
 from .dkt_plus import DKTPlus
+from .dkt_perturb import DKT_Perturb
 from .dkvmn import DKVMN
 from .deep_irt import DeepIRT
 from .sakt import SAKT
@@ -60,6 +61,8 @@ def init_model(model_name, model_config, data_config, emb_type, dataset_name=Non
         model = DKT(data_config["num_c"], **model_config, emb_type=emb_type, emb_path=data_config["emb_path"]).to(device)
     elif model_name == "dkt+":
         model = DKTPlus(data_config["num_c"], **model_config, emb_type=emb_type, emb_path=data_config["emb_path"]).to(device)
+    elif model_name == "dkt_perturb":
+    model = DKT(data_config["num_c"], **model_config, emb_type=emb_type, emb_path=data_config["emb_path"]).to(device)
     elif model_name == "dkvmn":
         model = DKVMN(data_config["num_c"], **model_config, emb_type=emb_type, emb_path=data_config["emb_path"]).to(device)
     elif model_name == "deep_irt":
