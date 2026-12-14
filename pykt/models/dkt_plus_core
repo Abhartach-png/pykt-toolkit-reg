@@ -1,0 +1,284 @@
+"""DKT+ with the CORE answer-bias mechanism.
+
+This is a first integration draft for the PyKT repository supplied by the user.
+
+Design choices:
+- Keep the original DKT+ concept-response interaction embedding and LSTM.
+- Keep a concept-level DKT+ auxiliary head for the original reconstruction and
+  temporal-smoothness regularisers.
+- Use CORE's question / knowledge-state branches and its sum-fusion equations
+  for the debiased, question-level prediction.
+- Replace DKT+'s ordinary next-concept BCE objective with CORE's classification
+  objective. The DKT+ reconstruction and smoothness terms remain auxiliary.
+
+Input `data` is the PyKT batch dictionary and must contain:
+  qseqs, cseqs, rseqs, shft_qseqs, shft_cseqs, shft_rseqs, smasks
+
+This draft assumes scalar concept IDs per interaction (the same assumption made
+by the supplied PyKT DKTPlus.forward(c, r) and its one_hot(c, num_c) training
+path). It does not implement multi-concept sequences.
+"""
+
+from typing import Dict, Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+class DKTPlusCORE(nn.Module):
+    def __init__(
+        self,
+        num_c: int,
+        num_q: int,
+        emb_size: int,
+        lambda_r: float = 0.0,
+        lambda_w1: float = 0.0,
+        lambda_w2: float = 0.0,
+        dropout: float = 0.1,
+        emb_type: str = "qid",
+        fusion_mode: str = "sum",
+    ):
+        super().__init__()
+        if emb_type != "qid":
+            raise NotImplementedError(
+                "DKTPlusCORE draft currently supports emb_type='qid' only."
+            )
+        if fusion_mode != "sum":
+            raise NotImplementedError(
+                "The supplied CORE DKT implementation uses fusion_mode='sum'."
+            )
+
+        self.model_name = "dkt+_core"
+        self.num_c = int(num_c)
+        self.num_q = int(num_q)
+        self.emb_size = int(emb_size)
+        self.hidden_size = self.emb_size
+        self.lambda_r = float(lambda_r)
+        self.lambda_w1 = float(lambda_w1)
+        self.lambda_w2 = float(lambda_w2)
+        self.emb_type = emb_type
+        self.fusion_mode = fusion_mode
+        self.eps = 1e-12
+
+        # Original DKT+ backbone: concept-response interaction embedding + LSTM.
+        self.interaction_emb = nn.Embedding(self.num_c * 2, self.emb_size)
+        self.lstm_layer = nn.LSTM(
+            self.emb_size, self.hidden_size, batch_first=True
+        )
+        self.dropout_layer = nn.Dropout(dropout)
+        self.dktplus_out = nn.Linear(self.hidden_size, self.num_c)
+
+        # CORE-specific question and concept representations.
+        # Shift IDs by +1 so that -1 padding maps to index 0.
+        self.question_emb = nn.Embedding(
+            self.num_q + 1, self.emb_size, padding_idx=0
+        )
+        self.concept_emb = nn.Embedding(
+            self.num_c + 1, self.emb_size, padding_idx=0
+        )
+
+        # CORE's factual knowledge logit, question-bias logit and state logit.
+        self.fc = nn.Sequential(
+            nn.Linear(3 * self.emb_size, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2),
+        )
+        self.q_nn = nn.Sequential(
+            nn.Linear(2 * self.emb_size, 32),
+            nn.ReLU(),
+            nn.Linear(32, 64),
+            nn.ReLU(),
+            nn.Linear(64, 2),
+        )
+        self.s_nn = nn.Linear(self.emb_size, 2)
+        self.constant = nn.Parameter(torch.tensor(0.0))
+
+    @staticmethod
+    def _shift_ids(ids: torch.Tensor, upper_bound: int, name: str) -> torch.Tensor:
+        """Map valid zero-based IDs to [1, upper_bound], padding -1 to 0."""
+        ids = ids.long()
+        if ids.numel() and (ids.min() < -1 or ids.max() >= upper_bound):
+            raise ValueError(
+                f"{name} IDs must be -1 (padding) or in [0, {upper_bound - 1}]; "
+                f"observed range [{int(ids.min())}, {int(ids.max())}]."
+            )
+        return torch.where(ids >= 0, ids + 1, torch.zeros_like(ids))
+
+    def _fusion(
+        self,
+        z_k: torch.Tensor,
+        z_q: torch.Tensor,
+        z_s: torch.Tensor,
+        q_fact: bool,
+        k_fact: bool,
+        s_fact: bool,
+    ) -> torch.Tensor:
+        # Match CORE's `sum` fusion and its log-sigmoid transformation.
+        if not k_fact:
+            z_k = self.constant * torch.ones_like(z_k)
+        if not q_fact:
+            z_q = self.constant * torch.ones_like(z_q)
+        if not s_fact:
+            z_s = self.constant * torch.ones_like(z_s)
+        z = z_k + z_q + z_s
+        return torch.log(torch.sigmoid(z) + self.eps)
+
+    def forward(self, data: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        q = data["qseqs"].long()
+        c = data["cseqs"].long()
+        r = data["rseqs"].long()
+        q_next = data["shft_qseqs"].long()
+        c_next = data["shft_cseqs"].long()
+
+        if c.ndim != 2 or q.ndim != 2 or r.ndim != 2:
+            raise ValueError(
+                "DKTPlusCORE expects scalar q/c/r sequences with shape [batch, seq]."
+            )
+        if not (q.shape == c.shape == r.shape):
+            raise ValueError("qseqs, cseqs and rseqs must have matching shapes.")
+        if q_next.shape != q.shape or c_next.shape != c.shape:
+            raise ValueError("Shifted q/c sequences must match the input sequence shape.")
+        if r.numel() and ((r < 0).any() or (r > 1).any()):
+            raise ValueError("rseqs must contain binary responses 0/1 (or valid padding).")
+
+        # Original DKT+ interaction encoding: x = concept + num_c * response.
+        # The supplied DKT+ implementation expects concept IDs usable directly
+        # as embedding indices; padded positions are expected to be masked and
+        # represented with a valid concept index by the data pipeline.
+        if c.numel() and ((c < 0).any() or (c >= self.num_c).any()):
+            raise ValueError(
+                "The DKT+ interaction embedding requires cseqs in [0, num_c-1]. "
+                "If your batches use -1 for padding, remap padded c IDs to a valid "
+                "concept ID before this embedding lookup and rely on smasks."
+            )
+        interaction_ids = c + self.num_c * r
+        interaction = self.interaction_emb(interaction_ids)
+        h, _ = self.lstm_layer(interaction)
+        h_drop = self.dropout_layer(h)
+
+        # DKT+ concept-level auxiliary predictions (for reconstruction/smoothness).
+        dktplus_probs = torch.sigmoid(self.dktplus_out(h_drop))
+
+        # CORE's question/concept context for the *next* interaction.
+        q_next_idx = self._shift_ids(q_next, self.num_q, "shft_qseqs")
+        c_next_idx = self._shift_ids(c_next, self.num_c, "shft_cseqs")
+        q_emb = self.question_emb(q_next_idx)
+        c_emb = self.concept_emb(c_next_idx)
+        q_context = torch.cat([q_emb, c_emb], dim=-1)
+
+        # CORE factual knowledge logit, question direct-effect logit and state logit.
+        knowledge_logits = self.fc(torch.cat([h_drop, q_context], dim=-1))
+        question_logits = self.q_nn(q_context.detach())
+        state_logits = self.s_nn(h_drop.detach())
+
+        z_qks = self._fusion(
+            knowledge_logits, question_logits, state_logits,
+            q_fact=True, k_fact=True, s_fact=True,
+        )
+        z_q = self._fusion(
+            knowledge_logits, question_logits, state_logits,
+            q_fact=True, k_fact=False, s_fact=False,
+        )
+        debiased_logits = z_qks - z_q
+
+        # Match the supplied CORE code's detached NDE/KL construction exactly.
+        z_nde = self._fusion(
+            knowledge_logits.detach(),
+            question_logits.detach(),
+            state_logits.detach(),
+            q_fact=True, k_fact=False, s_fact=False,
+        )
+
+        return {
+            "prob": torch.softmax(debiased_logits, dim=-1)[..., 1],
+            "debiased_logits": debiased_logits,
+            "te_logits": z_qks,
+            "question_logits": question_logits,
+            "nde_logits": z_nde,
+            "dktplus_probs": dktplus_probs,
+        }
+
+    def compute_loss(self, output: Dict[str, torch.Tensor], data: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Compute CORE classification/KL terms plus DKT+ auxiliary regularisers.
+
+        As in the supplied CORE code, the ordinary next-response BCE is replaced
+        by CORE's TE/question classification losses. DKT+'s reconstruction and
+        temporal-smoothness terms are retained as auxiliary losses.
+        """
+        sm = data["smasks"].bool()
+        target = data["shft_rseqs"].long()
+        r = data["rseqs"].float()
+        c = data["cseqs"].long()
+        c_next = data["shft_cseqs"].long()
+
+        if sm.shape != target.shape:
+            raise ValueError(
+                f"smasks shape {tuple(sm.shape)} must match shifted targets "
+                f"{tuple(target.shape)}."
+            )
+        if not sm.any():
+            raise ValueError("Batch contains no valid shifted interactions (smasks all false).")
+
+        te_logits = output["te_logits"][sm]
+        q_logits = output["question_logits"][sm]
+        nde_logits = output["nde_logits"][sm]
+        debiased_logits = output["debiased_logits"][sm]
+        target_valid = target[sm]
+
+        # CORE source: classification on TE and question branches.
+        loss_cls = F.cross_entropy(te_logits, target_valid) + F.cross_entropy(
+            q_logits, target_valid
+        )
+
+        # CORE source: KL-like term using detached TE and NDE distributions.
+        # Since both tensors are detached in the supplied source, this term has
+        # no gradient contribution; retained here for faithful source parity.
+        p_te = torch.softmax(te_logits, dim=-1).detach()
+        loss_kl = -(p_te * torch.log_softmax(nde_logits, dim=-1)).sum(dim=-1).mean()
+        loss_core = loss_cls + loss_kl
+
+        # DKT+ reconstruction regulariser: predict the current response for c_t.
+        dkt_probs = output["dktplus_probs"]
+        if c.numel() and ((c < 0).any() or (c >= self.num_c).any()):
+            raise ValueError("cseqs must be valid concept IDs for the DKT+ reconstruction loss.")
+        if c_next.numel() and ((c_next < 0).any() or (c_next >= self.num_c).any()):
+            raise ValueError("shft_cseqs must be valid concept IDs for the DKT+ next-concept gather.")
+
+        y_curr = dkt_probs.gather(-1, c.unsqueeze(-1)).squeeze(-1)
+        loss_reconstruction = F.binary_cross_entropy(y_curr[sm], r[sm])
+
+        # DKT+ temporal smoothness terms; use the same adjacent-step mask as PyKT.
+        if dkt_probs.size(1) > 1:
+            adjacent_mask = sm[:, 1:]
+            delta = dkt_probs[:, 1:] - dkt_probs[:, :-1]
+            if adjacent_mask.any():
+                loss_w1 = delta.abs().sum(dim=-1)[adjacent_mask].mean() / self.num_c
+                loss_w2 = (delta.norm(p=2, dim=-1).pow(2)[adjacent_mask].mean()) / self.num_c
+            else:
+                zero = dkt_probs.sum() * 0.0
+                loss_w1, loss_w2 = zero, zero
+        else:
+            zero = dkt_probs.sum() * 0.0
+            loss_w1, loss_w2 = zero, zero
+
+        loss_total = (
+            loss_core
+            + self.lambda_r * loss_reconstruction
+            + self.lambda_w1 * loss_w1
+            + self.lambda_w2 * loss_w2
+        )
+
+        return {
+            "loss": loss_total,
+            "loss_core": loss_core,
+            "loss_cls": loss_cls,
+            "loss_kl": loss_kl,
+            "loss_reconstruction": loss_reconstruction,
+            "loss_w1": loss_w1,
+            "loss_w2": loss_w2,
+            "prob": output["prob"],
+            "target": target,
+            "mask": sm,
+            "debiased_logits": debiased_logits,
+        }
