@@ -121,6 +121,18 @@ def evaluate(model, test_loader, model_name, rel=None, save_path=""):
             elif model_name in ["dkt", "dkt+"]:
                 y = model(c.long(), r.long())
                 y = (y * one_hot(cshft.long(), model.num_c)).sum(-1)
+            
+            #ADDED DKT+_core
+            elif model_name == "dkt+_core":
+                # Move batch tensors to the model device
+                core_data = {k: v.to(device) if torch.is_tensor(v) else v for k, v in dcur.items()}
+                # Obtain CORE predictions
+                output = model(core_data)
+                # Extract final debiased probabilities
+                y = output["prob"]
+                # CORE predictions are question-level
+                c, cshft = q, qshft
+                
             elif model_name in ["dkt_enhance_pro", "sakt_enhance_pro"]:
                 y = model(q.long(), r.long(), c.long(), qshft.long(), cshft.long())
                 c, cshft = q, qshft
