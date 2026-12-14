@@ -224,6 +224,22 @@ def model_forward(model, data, rel=None):
         y_next = (y * one_hot(cshft.long(), model.num_c)).sum(-1)
         y_curr = (y * one_hot(c.long(), model.num_c)).sum(-1)
         ys = [y_next, y_curr, y]
+    elif model_name == "dkt+_core":
+
+    # Move the batch tensors onto the model device
+    core_data = {
+        k: v.to(device) if torch.is_tensor(v) else v
+        for k, v in dcur.items()
+    }
+
+    # Forward pass
+    output = model(core_data)
+
+    # Calculate CORE + DKT+ objective
+    loss_dict = model.compute_loss(output, core_data)
+
+    loss = loss_dict["loss"]
+    
     elif model_name in ["dkt_forget"]:
         y = model(c.long(), r.long(), dgaps)
         y = (y * one_hot(cshft.long(), model.num_c)).sum(-1)
@@ -284,8 +300,8 @@ def model_forward(model, data, rel=None):
     elif model_name == "dimkt":
         y = model(q.long(),c.long(),sd.long(),qd.long(),r.long(),qshft.long(),cshft.long(),sdshft.long(),qdshft.long())
         ys.append(y) 
-
-    if model_name not in ["atkt", "atktfix"]+que_type_models or model_name in ["lpkt", "rkt", "dkt_enhance_pro", "dkvmn_enhance_pro", "sakt_enhance_pro", "cgmkt", "cdfkt"]:
+    #ADDED dkt+_core as an exception
+    if model_name not in ["atkt", "atktfix","dkt+_core"]+que_type_models or model_name in ["lpkt", "rkt", "dkt_enhance_pro", "dkvmn_enhance_pro", "sakt_enhance_pro", "cgmkt", "cdfkt"]:
         loss = cal_loss(model, ys, r, rshft, sm, preloss)
     if model_name in ["akt_enhance_pro_qid", "simplekt_enhance_pro_qid"]:
         loss = cal_loss(model, ys, r, rshft, sm, preloss)
