@@ -11,6 +11,7 @@ from .sakt import SAKT
 from .saint import SAINT
 from .kqn import KQN
 from .atkt import ATKT
+from .atkt_core import ATKT_CORE
 from .dkt_forget import DKTForget
 from .akt import AKT
 from .gkt import GKT
